@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Delhi-NCR AQI & Crop-Burning Attribution Engine</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -9,43 +10,116 @@
     html, body { height: 100%; margin: 0; }
     body {
       display: flex; flex-direction: column;
-      font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a; color: #f8fafc;
     }
     #topbar {
-      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
       padding: 12px 20px; background: #1e293b; border-bottom: 1px solid #334155;
     }
-    #map { flex: 1; min-height: 360px; width: 100%; background: #0f172a; }
+    .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    #map-wrap { position: relative; flex: 1; min-height: 360px; width: 100%; }
+    #map { height: 100%; width: 100%; background: #0f172a; }
     .osm-dark-tiles .leaflet-tile-pane {
       filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%);
     }
     button {
       background: #3b82f6; color: white; border: none; padding: 8px 14px;
-      border-radius: 6px; cursor: pointer; font-weight: 600; margin-left: 8px;
+      border-radius: 6px; cursor: pointer; font-weight: 600;
     }
     button.secondary { background: #475569; }
+    button.active { outline: 2px solid #93c5fd; }
     .meta { font-size: 0.9rem; color: #cbd5e1; }
+    #panel {
+      position: absolute; bottom: 20px; left: 16px; z-index: 1000;
+      width: 285px; max-width: calc(100vw - 32px);
+      background: rgba(15, 23, 42, 0.9); backdrop-filter: blur(8px);
+      border: 1px solid #334155; border-radius: 10px; padding: 14px;
+      font-size: 0.82rem; line-height: 1.4; box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
+    }
+    .panel-header {
+      display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;
+    }
+    .badge {
+      font-size: 0.72rem; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4);
+    }
+    .stat-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px;
+    }
+    .stat-box {
+      background: rgba(30, 41, 59, 0.75); border: 1px solid #334155; border-radius: 6px; padding: 7px 9px;
+    }
+    .stat-label { font-size: 0.7rem; color: #94a3b8; }
+    .stat-val { font-size: 1rem; font-weight: 700; color: #f8fafc; }
+    .bar-track {
+      height: 8px; border-radius: 999px; overflow: hidden; background: #38bdf8; margin: 6px 0 4px;
+    }
+    .bar-fire { height: 100%; background: #f97316; transition: width 0.25s ease; }
+    .bar-labels {
+      display: flex; justify-content: space-between; font-size: 0.74rem; color: #cbd5e1; margin-bottom: 10px;
+    }
+    .legend-title { font-weight: 600; color: #e2e8f0; margin-bottom: 5px; font-size: 0.76rem; }
+    .legend-row { display: flex; align-items: center; gap: 7px; margin: 3px 0; color: #cbd5e1; font-size: 0.75rem; }
+    .swatch { width: 12px; height: 12px; border-radius: 3px; flex-shrink: 0; }
+    .dot-swatch { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; border: 1.5px solid #fb923c; flex-shrink: 0; }
+    .hint { margin-top: 8px; font-size: 0.71rem; color: #94a3b8; }
   </style>
 </head>
 <body>
   <div id="topbar">
     <div>
       <strong>Delhi-NCR Causal AQI Attribution Engine</strong>
-      <span id="weather-meta" class="meta" style="margin-left:16px;">Loading telemetry...</span>
+      <span id="weather-meta" class="meta" style="margin-left:14px;">Loading telemetry...</span>
     </div>
-    <div>
-      <button onclick="loadData('live')">Live Feed</button>
-      <button class="secondary" onclick="loadData('peak_replay')">Nov Smog Peak Replay</button>
-      <a href="/docs" target="_blank" style="color:#93c5fd; margin-left:14px; text-decoration:none;">API Docs ↗</a>
+    <div class="actions">
+      <button id="btn-live" class="secondary" onclick="loadData('live')">Live Feed</button>
+      <button id="btn-peak" class="active" onclick="loadData('peak_replay')">Nov Smog Peak Replay</button>
+      <a href="/docs" target="_blank" style="color:#93c5fd; margin-left:6px; text-decoration:none; font-size:0.9rem;">API Docs ↗</a>
     </div>
   </div>
-  <div id="map"></div>
+  <div id="map-wrap">
+    <div id="map"></div>
+    <div id="panel">
+      <div class="panel-header">
+        <strong>Attribution Summary</strong>
+        <span id="mode-badge" class="badge">Peak Replay</span>
+      </div>
+      <div class="stat-grid">
+        <div class="stat-box">
+          <div class="stat-label">Mean Pred PM2.5</div>
+          <div id="sum-pm25" class="stat-val">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Stations / Fires</div>
+          <div id="sum-counts" class="stat-val">--</div>
+        </div>
+      </div>
+      <div class="bar-track"><div id="sum-fire-bar" class="bar-fire" style="width: 0%;"></div></div>
+      <div class="bar-labels">
+        <span>Stubble: <strong id="sum-stubble">--%</strong></span>
+        <span>Local/Trap: <strong id="sum-local">--%</strong></span>
+      </div>
+      <div class="legend-title">H3 Hex Stubble-Burning Share</div>
+      <div class="legend-row"><span class="swatch" style="background:#ef4444;"></span> &gt; 40% (Severe Smoke Plume)</div>
+      <div class="legend-row"><span class="swatch" style="background:#f97316;"></span> 20% – 40% (Elevated Advection)</div>
+      <div class="legend-row"><span class="swatch" style="background:#eab308;"></span> 10% – 20% (Moderate Contribution)</div>
+      <div class="legend-row"><span class="swatch" style="background:#22c55e;"></span> &lt; 10% (Local / Trapping Dominant)</div>
+      <div class="legend-row"><span class="dot-swatch"></span> NASA VIIRS Fire (sized by FRP MW)</div>
+      <div class="hint">Click any H3 hexagon for station PM2.5 + TreeSHAP breakdown.</div>
+    </div>
+  </div>
 
   <script>
     const OSM_FALLBACK_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
     const mapEl = document.getElementById("map");
     const map = L.map("map").setView([28.65, 77.22], 10);
     let baseLayer = null;
+
+    function compassLabel(deg) {
+      const dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+      return dirs[Math.round((((deg % 360) + 360) % 360) / 45) % 8];
+    }
 
     function setBasemap(tileUrl, provider) {
       if (baseLayer) map.removeLayer(baseLayer);
@@ -73,8 +147,25 @@
       return pct > 40 ? "#ef4444" : pct > 20 ? "#f97316" : pct > 10 ? "#eab308" : "#22c55e";
     }
 
+    function updateSummary(mode, data) {
+      const features = (data.hex_geojson && data.hex_geojson.features) || [];
+      const n = features.length;
+      const meanPred = n ? features.reduce((s, f) => s + f.properties.pred_pm25, 0) / n : 0;
+      const meanStubble = n ? features.reduce((s, f) => s + f.properties.stubble_share_pct, 0) / n : 0;
+      const meanLocal = 100 - meanStubble;
+
+      document.getElementById("mode-badge").textContent = mode === "live" ? "Live Feed" : "Nov 8 Peak Replay";
+      document.getElementById("sum-pm25").textContent = n ? `${meanPred.toFixed(1)} µg/m³` : "--";
+      document.getElementById("sum-counts").textContent = `${n} / ${data.fires.length}`;
+      document.getElementById("sum-stubble").textContent = `${meanStubble.toFixed(1)}%`;
+      document.getElementById("sum-local").textContent = `${meanLocal.toFixed(1)}%`;
+      document.getElementById("sum-fire-bar").style.width = `${Math.min(100, Math.max(0, meanStubble))}%`;
+    }
+
     async function loadData(mode) {
       const metaEl = document.getElementById("weather-meta");
+      document.getElementById("btn-live").className = mode === "live" ? "active" : "secondary";
+      document.getElementById("btn-peak").className = mode === "peak_replay" ? "active" : "secondary";
       metaEl.textContent = `Fetching ${mode} telemetry...`;
       try {
         const res = await fetch(`/api/attribution?mode=${mode}`);
@@ -84,10 +175,12 @@
           return;
         }
         const data = await res.json();
+        const wDir = Math.round(data.weather.wind_dir_deg);
 
         metaEl.textContent =
-          `Wind: ${data.weather.wind_speed_kmh} km/h from ${data.weather.wind_dir_deg}° | ` +
+          `Wind: ${data.weather.wind_speed_kmh} km/h from ${compassLabel(wDir)} (${wDir}°) | ` +
           `BLH: ${data.weather.boundary_layer_m} m | Upwind Fires: ${data.fires.length}`;
+        updateSummary(mode, data);
 
         if (hexLayer) map.removeLayer(hexLayer);
         fireLayer.clearLayers();
@@ -102,6 +195,7 @@
             layer.bindPopup(`
               <b>${p.station}</b> (H3: ${p.h3_cell})<br/>
               Observed PM2.5: <b>${p.observed_pm25} µg/m³</b><br/>
+              Model Pred PM2.5: <b>${p.pred_pm25} µg/m³</b>
               <hr/>
               🔥 Crop-Burning Share: <b>${p.stubble_share_pct}%</b><br/>
               🚗 Local/Background Share: <b>${p.local_share_pct}%</b><br/>
