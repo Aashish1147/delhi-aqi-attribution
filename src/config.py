@@ -5,8 +5,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-OPENAQ_API_KEY = os.getenv("OPENAQ_API_KEY", "")
-NASA_FIRMS_MAP_KEY = os.getenv("NASA_FIRMS_MAP_KEY", "")
+OPENAQ_API_KEY = os.getenv("OPENAQ_API_KEY", "").strip()
+NASA_FIRMS_MAP_KEY = os.getenv("NASA_FIRMS_MAP_KEY", "").strip()
 CARTO_BASEMAPS_API_KEY = os.getenv("CARTO_BASEMAPS_API_KEY", "").strip()
 
 # Delhi-NCR bounding box: [min_lon, min_lat, max_lon, max_lat]

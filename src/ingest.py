@@ -1,4 +1,7 @@
 import io
+import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 
 import httpx
 import pandas as pd
@@ -10,6 +13,40 @@ from src.config import (
     NASA_FIRMS_MAP_KEY,
     OPENAQ_API_KEY,
 )
+
+_WEATHER_CACHE: dict[tuple, tuple[float, pd.DataFrame]] = {}
+_WEATHER_LOCK = Lock()
+_MET_NO_USER_AGENT = (
+    "delhi-aqi-attribution/1.0 (https://github.com/Aashish1147/delhi-aqi-attribution)"
+)
+
+
+def _fetch_location_latest(
+    client: httpx.Client, loc_id: int, headers: dict, sensor_meta: dict
+) -> list[dict]:
+    """Fetch latest PM2.5 readings for a single OpenAQ location."""
+    resp = client.get(
+        f"https://api.openaq.org/v3/locations/{loc_id}/latest",
+        headers=headers,
+    )
+    if resp.status_code != 200:
+        return []
+
+    rows = []
+    for item in resp.json().get("results", []):
+        sid = item.get("sensorsId")
+        val = item.get("value")
+        if sid in sensor_meta and val is not None and 0 < val < 1500:
+            rows.append(
+                {
+                    "station_name": sensor_meta[sid]["station_name"],
+                    "lat": sensor_meta[sid]["lat"],
+                    "lon": sensor_meta[sid]["lon"],
+                    "pm25": float(val),
+                    "timestamp": item["datetime"]["utc"],
+                }
+            )
+    return rows
 
 
 def fetch_openaq_live_pm25() -> pd.DataFrame:
@@ -30,44 +67,31 @@ def fetch_openaq_live_pm25() -> pd.DataFrame:
         locations = loc_resp.json().get("results", [])
 
         sensor_meta = {}
+        location_ids = []
+        seen_locations = set()
         for loc in locations:
             coords = loc.get("coordinates", {})
+            loc_id = loc["id"]
             for s in loc.get("sensors", []):
                 if s.get("parameter", {}).get("id") == 2:
                     sensor_meta[s["id"]] = {
-                        "location_id": loc["id"],
+                        "location_id": loc_id,
                         "station_name": loc["name"],
                         "lat": coords.get("latitude"),
                         "lon": coords.get("longitude"),
                     }
+                    if loc_id not in seen_locations:
+                        seen_locations.add(loc_id)
+                        location_ids.append(loc_id)
 
         records = []
-        seen_locations = set()
-        for meta in list(sensor_meta.values())[:35]:
-            loc_id = meta["location_id"]
-            if loc_id in seen_locations:
-                continue
-            seen_locations.add(loc_id)
-
-            latest_resp = client.get(
-                f"https://api.openaq.org/v3/locations/{loc_id}/latest",
-                headers=headers,
-            )
-            if latest_resp.status_code != 200:
-                continue
-            for item in latest_resp.json().get("results", []):
-                sid = item.get("sensorsId")
-                val = item.get("value")
-                if sid in sensor_meta and val is not None and 0 < val < 1500:
-                    records.append(
-                        {
-                            "station_name": sensor_meta[sid]["station_name"],
-                            "lat": sensor_meta[sid]["lat"],
-                            "lon": sensor_meta[sid]["lon"],
-                            "pm25": float(val),
-                            "timestamp": item["datetime"]["utc"],
-                        }
-                    )
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [
+                pool.submit(_fetch_location_latest, client, loc_id, headers, sensor_meta)
+                for loc_id in location_ids[:35]
+            ]
+            for fut in futures:
+                records.extend(fut.result())
 
     df = pd.DataFrame(records)
     if not df.empty:
@@ -100,13 +124,63 @@ def fetch_nasa_firms_fires(day_range: int = 2) -> pd.DataFrame:
     return df[["latitude", "longitude", "frp", "acq_datetime"]].reset_index(drop=True)
 
 
+def _fetch_met_no_live_weather(lat: float, lon: float) -> pd.DataFrame:
+    """Fetch live hourly weather from api.met.no as a keyless fallback when Open-Meteo rate-limits."""
+    resp = httpx.get(
+        "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+        params={"lat": round(lat, 4), "lon": round(lon, 4)},
+        headers={"User-Agent": _MET_NO_USER_AGENT},
+        timeout=15.0,
+    )
+    resp.raise_for_status()
+
+    rows = []
+    for entry in resp.json().get("properties", {}).get("timeseries", [])[:48]:
+        data = entry.get("data", {})
+        details = data.get("instant", {}).get("details", {})
+        next_1h = data.get("next_1_hours", {}).get("details", {})
+        wind_ms = details.get("wind_speed")
+        wind_dir = details.get("wind_from_direction")
+        if wind_ms is None or wind_dir is None:
+            continue
+
+        ts = pd.to_datetime(entry["time"], utc=True)
+        ist_hour = (ts.hour + 5.5) % 24.0
+        # Daytime convective mixing vs shallow nocturnal boundary layer estimate
+        est_blh = 750.0 if 9.0 <= ist_hour <= 17.0 else 220.0
+        rows.append(
+            {
+                "wind_speed_10m": round(float(wind_ms) * 3.6, 2),
+                "wind_direction_10m": float(wind_dir),
+                "boundary_layer_height": est_blh,
+                "temperature_2m": float(details.get("air_temperature", 20.0)),
+                "relative_humidity_2m": float(details.get("relative_humidity", 55.0)),
+                "precipitation": float(next_1h.get("precipitation_amount", 0.0)),
+                "timestamp": ts,
+            }
+        )
+
+    if not rows:
+        raise ValueError("MET Norway returned no usable timeseries entries.")
+    return pd.DataFrame(rows)
+
+
 def fetch_open_meteo_weather(
     lat: float = DELHI_CENTER[0],
     lon: float = DELHI_CENTER[1],
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> pd.DataFrame:
-    """Fetch hourly meteorological & boundary layer data from Open-Meteo."""
+    """Fetch hourly meteorological & boundary layer data from Open-Meteo (with cache & fallback)."""
+    cache_key = (round(lat, 4), round(lon, 4), start_date, end_date)
+    ttl = 86400.0 if (start_date and end_date) else 900.0
+    now = time.monotonic()
+
+    with _WEATHER_LOCK:
+        cached = _WEATHER_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < ttl:
+            return cached[1].copy()
+
     hourly_vars = (
         "wind_speed_10m,wind_direction_10m,boundary_layer_height,"
         "temperature_2m,relative_humidity_2m,precipitation"
@@ -132,9 +206,21 @@ def fetch_open_meteo_weather(
             "timezone": "UTC",
         }
 
-    resp = httpx.get(url, params=params, timeout=20.0)
-    resp.raise_for_status()
-    hourly = resp.json()["hourly"]
-    df = pd.DataFrame(hourly)
-    df["timestamp"] = pd.to_datetime(df["time"], utc=True)
-    return df.drop(columns=["time"])
+    try:
+        resp = httpx.get(url, params=params, timeout=20.0)
+        resp.raise_for_status()
+        hourly = resp.json()["hourly"]
+        df = pd.DataFrame(hourly)
+        df["timestamp"] = pd.to_datetime(df["time"], utc=True)
+        df = df.drop(columns=["time"])
+    except (httpx.HTTPError, KeyError, ValueError):
+        if cached:
+            return cached[1].copy()
+        if not (start_date and end_date):
+            df = _fetch_met_no_live_weather(lat, lon)
+        else:
+            raise
+
+    with _WEATHER_LOCK:
+        _WEATHER_CACHE[cache_key] = (now, df.copy())
+    return df

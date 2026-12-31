@@ -1,6 +1,9 @@
+import httpx
 import pandas as pd
 from fastapi.testclient import TestClient
 
+import app.main as main_module
+import src.ingest as ingest_module
 from app.main import app
 from src.config import (
     OSM_FALLBACK_BASEMAP_URL,
@@ -94,3 +97,86 @@ def test_health_and_config_endpoints():
     body = cfg.json()
     assert "basemap_url" in body
     assert body["basemap_provider"] in {"carto", "osm_fallback"}
+
+
+def test_open_meteo_falls_back_to_met_no_on_429(monkeypatch):
+    """Verify live weather falls back to api.met.no and converts m/s wind to km/h."""
+    ingest_module._WEATHER_CACHE.clear()
+
+    def fake_get(url, **kwargs):
+        req = httpx.Request("GET", url)
+        if "open-meteo.com" in url:
+            return httpx.Response(429, request=req)
+        return httpx.Response(
+            200,
+            request=req,
+            json={
+                "properties": {
+                    "timeseries": [
+                        {
+                            "time": "2026-12-31T10:00:00Z",
+                            "data": {
+                                "instant": {
+                                    "details": {
+                                        "wind_speed": 2.5,
+                                        "wind_from_direction": 300.0,
+                                        "air_temperature": 18.0,
+                                        "relative_humidity": 60.0,
+                                    }
+                                },
+                                "next_1_hours": {"details": {"precipitation_amount": 0.2}},
+                            },
+                        }
+                    ]
+                }
+            },
+        )
+
+    monkeypatch.setattr(ingest_module.httpx, "get", fake_get)
+    df = ingest_module.fetch_open_meteo_weather()
+    assert len(df) == 1
+    assert df.loc[0, "wind_speed_10m"] == 9.0  # 2.5 m/s * 3.6
+    assert df.loc[0, "wind_direction_10m"] == 300.0
+    assert df.loc[0, "precipitation"] == 0.2
+
+
+def test_live_empty_stations_returns_503_and_cache_works(monkeypatch):
+    """Verify empty OpenAQ response returns 503 (not 500) and peak_replay uses TTL cache."""
+    main_module._ATTRIBUTION_CACHE.clear()
+    client = TestClient(app)
+
+    monkeypatch.setattr(main_module, "fetch_openaq_live_pm25", lambda: pd.DataFrame())
+    monkeypatch.setattr(main_module, "fetch_nasa_firms_fires", lambda day_range=2: pd.DataFrame())
+    monkeypatch.setattr(
+        main_module,
+        "fetch_open_meteo_weather",
+        lambda **kwargs: pd.DataFrame(
+            [
+                {
+                    "wind_speed_10m": 6.0,
+                    "wind_direction_10m": 300.0,
+                    "boundary_layer_height": 200.0,
+                    "temperature_2m": 18.0,
+                    "relative_humidity_2m": 50.0,
+                    "precipitation": 0.0,
+                    "timestamp": pd.Timestamp("2026-12-31 10:00:00", tz="UTC"),
+                }
+            ]
+        ),
+    )
+
+    live_resp = client.get("/api/attribution?mode=live")
+    assert live_resp.status_code == 503
+
+    calls = {"count": 0}
+
+    def counting_peak_weather(**kwargs):
+        calls["count"] += 1
+        raise httpx.ConnectError("simulated archive outage")
+
+    monkeypatch.setattr(main_module, "fetch_open_meteo_weather", counting_peak_weather)
+    p1 = client.get("/api/attribution?mode=peak_replay")
+    p2 = client.get("/api/attribution?mode=peak_replay")
+    assert p1.status_code == 200
+    assert p2.status_code == 200
+    assert calls["count"] == 1  # second request served from TTL cache
