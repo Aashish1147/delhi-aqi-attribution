@@ -70,6 +70,10 @@ def test_carto_basemap_url_key_handling():
 
     assert has_carto_api_key("test_carto_key_123")
     assert get_carto_basemap_url("test_carto_key_123") == f"{base_url}?key=test_carto_key_123"
+    assert (
+        get_carto_basemap_url('CARTO_BASEMAPS_API_KEY="test_carto_key_123"')
+        == f"{base_url}?key=test_carto_key_123"
+    )
 
     fallback_cfg = get_basemap_config("")
     assert fallback_cfg == {
