@@ -1,5 +1,7 @@
 import pandas as pd
+from fastapi.testclient import TestClient
 
+from app.main import app
 from src.config import (
     OSM_FALLBACK_BASEMAP_URL,
     get_basemap_config,
@@ -77,3 +79,18 @@ def test_carto_basemap_url_key_handling():
         "basemap_provider": "carto",
         "carto_key_configured": True,
     }
+
+
+def test_health_and_config_endpoints():
+    """Verify lightweight /health and /api/config FastAPI endpoints."""
+    client = TestClient(app)
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+
+    cfg = client.get("/api/config")
+    assert cfg.status_code == 200
+    body = cfg.json()
+    assert "basemap_url" in body
+    assert body["basemap_provider"] in {"carto", "osm_fallback"}

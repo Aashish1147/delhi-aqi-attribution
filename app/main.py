@@ -28,6 +28,12 @@ def serve_dashboard():
     return FileResponse("app/static/index.html")
 
 
+@app.get("/health")
+def health_check():
+    """Lightweight health check endpoint for container platforms."""
+    return {"status": "ok"}
+
+
 @app.get("/api/config")
 def get_frontend_config():
     """Return frontend map configuration including authenticated CARTO basemap URL."""

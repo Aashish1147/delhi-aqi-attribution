@@ -41,5 +41,10 @@ ruff check src app scripts tests
 pytest -v
 ```
 
+## Deployment (Render Free Docker)
+1. Push this repository to GitHub (`render.yaml` and `Dockerfile` are preconfigured for Render's free Docker tier).
+2. In [Render](https://dashboard.render.com/), choose **New + → Blueprint** (or **Web Service** → Docker) and connect your GitHub repository.
+3. Add your secrets as environment variables: `OPENAQ_API_KEY`, `NASA_FIRMS_MAP_KEY`, and `CARTO_BASEMAPS_API_KEY`.
+
 ## Architecture
 `OpenAQ v3 + NASA FIRMS + Open-Meteo` → `H3 Res-7 & Wind Back-Trajectory Engine` → `Monotonic LightGBM (Counterfactual + TreeSHAP)` → `FastAPI + Leaflet H3 Choropleth`
