@@ -1,0 +1,45 @@
+---
+title: Delhi-NCR AQI & Crop-Burning Attribution Engine
+emoji: 🌫️
+colorFrom: red
+colorTo: indigo
+sdk: docker
+app_port: 7860
+---
+
+# Delhi-NCR Hyperlocal Air Quality & Crop-Burning Attribution Engine
+
+A spatiotemporal causal attribution engine that separates **upwind agricultural stubble burning** (Punjab/Haryana) from **local traffic, industrial emissions, and winter boundary-layer trapping** across Delhi-NCR.
+
+## Key Features
+- **Live Multi-API Ingestion:** Aggregates real-time CPCB/DPCC PM2.5 readings via **OpenAQ v3**, active VIIRS 375m fire hotspots via **NASA FIRMS**, and hourly wind/boundary-layer fields via **Open-Meteo**.
+- **Uber H3 Spatial Indexing:** Maps sensor telemetry onto **H3 Resolution 7** hexagonal grids (~5.16 km² per cell) for uniform spatial neighborhoods.
+- **Physics-Informed Wind Back-Trajectory:** Weights upwind Fire Radiative Power (FRP) by angular plume alignment, inverse-distance dispersion, and wind-speed transit lag.
+- **Causal Counterfactual Attribution + TreeSHAP:** Evaluates `do(F_fire = 0)` on a monotonically constrained **LightGBM** model to estimate the exact % of PM2.5 attributable to crop burning vs. local sources.
+- **Interactive Dark-Mode Map:** Built with **FastAPI** + **Leaflet**, featuring a **Live Feed** and a **Nov Smog Peak Replay** mode.
+
+## Quickstart (Local)
+```bash
+git clone https://github.com/<your-username>/delhi-aqi-attribution.git
+cd delhi-aqi-attribution
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+cp .env.example .env
+# Add your OPENAQ_API_KEY, NASA_FIRMS_MAP_KEY, and CARTO_BASEMAPS_API_KEY to .env
+
+python scripts/train_pipeline.py
+uvicorn app.main:app --reload
+```
+- **Dashboard:** `http://127.0.0.1:8000`
+- **API Docs (Swagger):** `http://127.0.0.1:8000/docs`
+
+## Testing & Linting
+```bash
+ruff check src app scripts tests
+pytest -v
+```
+
+## Architecture
+`OpenAQ v3 + NASA FIRMS + Open-Meteo` → `H3 Res-7 & Wind Back-Trajectory Engine` → `Monotonic LightGBM (Counterfactual + TreeSHAP)` → `FastAPI + Leaflet H3 Choropleth`

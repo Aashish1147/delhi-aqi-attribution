@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Delhi-NCR AQI & Crop-Burning Attribution Engine</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex; flex-direction: column;
+      font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc;
+    }
+    #topbar {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+      padding: 12px 20px; background: #1e293b; border-bottom: 1px solid #334155;
+    }
+    #map { flex: 1; min-height: 360px; width: 100%; background: #0f172a; }
+    .osm-dark-tiles .leaflet-tile-pane {
+      filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%);
+    }
+    button {
+      background: #3b82f6; color: white; border: none; padding: 8px 14px;
+      border-radius: 6px; cursor: pointer; font-weight: 600; margin-left: 8px;
+    }
+    button.secondary { background: #475569; }
+    .meta { font-size: 0.9rem; color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <div id="topbar">
+    <div>
+      <strong>Delhi-NCR Causal AQI Attribution Engine</strong>
+      <span id="weather-meta" class="meta" style="margin-left:16px;">Loading telemetry...</span>
+    </div>
+    <div>
+      <button onclick="loadData('live')">Live Feed</button>
+      <button class="secondary" onclick="loadData('peak_replay')">Nov Smog Peak Replay</button>
+      <a href="/docs" target="_blank" style="color:#93c5fd; margin-left:14px; text-decoration:none;">API Docs ↗</a>
+    </div>
+  </div>
+  <div id="map"></div>
+
+  <script>
+    const OSM_FALLBACK_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+    const mapEl = document.getElementById("map");
+    const map = L.map("map").setView([28.65, 77.22], 10);
+    let baseLayer = null;
+
+    function setBasemap(tileUrl, provider) {
+      if (baseLayer) map.removeLayer(baseLayer);
+      const isOsm = provider === "osm_fallback";
+      mapEl.classList.toggle("osm-dark-tiles", isOsm);
+
+      const opts = isOsm
+        ? { attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors', maxZoom: 19 }
+        : {
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+            subdomains: "abcd",
+            maxZoom: 20
+          };
+
+      baseLayer = L.tileLayer(tileUrl, opts).addTo(map);
+      if (!isOsm) {
+        baseLayer.once("tileerror", () => setBasemap(OSM_FALLBACK_URL, "osm_fallback"));
+      }
+    }
+
+    let hexLayer = null;
+    let fireLayer = L.layerGroup().addTo(map);
+
+    function colorByStubbleShare(pct) {
+      return pct > 40 ? "#ef4444" : pct > 20 ? "#f97316" : pct > 10 ? "#eab308" : "#22c55e";
+    }
+
+    async function loadData(mode) {
+      const metaEl = document.getElementById("weather-meta");
+      metaEl.textContent = `Fetching ${mode} telemetry...`;
+      try {
+        const res = await fetch(`/api/attribution?mode=${mode}`);
+        if (!res.ok) {
+          const detail = await res.text();
+          metaEl.textContent = `Error (${res.status}) loading ${mode} mode: ${detail.slice(0, 120)}`;
+          return;
+        }
+        const data = await res.json();
+
+        metaEl.textContent =
+          `Wind: ${data.weather.wind_speed_kmh} km/h from ${data.weather.wind_dir_deg}° | ` +
+          `BLH: ${data.weather.boundary_layer_m} m | Upwind Fires: ${data.fires.length}`;
+
+        if (hexLayer) map.removeLayer(hexLayer);
+        fireLayer.clearLayers();
+
+        hexLayer = L.geoJSON(data.hex_geojson, {
+          style: f => ({
+            fillColor: colorByStubbleShare(f.properties.stubble_share_pct),
+            weight: 1.5, color: "#0f172a", fillOpacity: 0.72
+          }),
+          onEachFeature: (f, layer) => {
+            const p = f.properties;
+            layer.bindPopup(`
+              <b>${p.station}</b> (H3: ${p.h3_cell})<br/>
+              Observed PM2.5: <b>${p.observed_pm25} µg/m³</b><br/>
+              <hr/>
+              🔥 Crop-Burning Share: <b>${p.stubble_share_pct}%</b><br/>
+              🚗 Local/Background Share: <b>${p.local_share_pct}%</b><br/>
+              <small>SHAP Δ — Fire: ${p.shap_fire}, Weather Trap: ${p.shap_met}, Local: ${p.shap_local}</small>
+            `);
+          }
+        }).addTo(map);
+
+        data.fires.forEach(f => {
+          L.circleMarker([f.lat, f.lon], {
+            radius: Math.min(8, Math.max(3, Math.sqrt(f.frp) / 2)),
+            color: "#fb923c", fillColor: "#ef4444", fillOpacity: 0.85, weight: 1
+          }).bindTooltip(`NASA VIIRS Fire | FRP: ${f.frp} MW`).addTo(fireLayer);
+        });
+      } catch (err) {
+        metaEl.textContent = `Unable to reach API (/api/attribution): ${err.message}`;
+      }
+    }
+
+    async function initDashboard() {
+      try {
+        const cfgRes = await fetch("/api/config");
+        if (cfgRes.ok) {
+          const cfg = await cfgRes.json();
+          setBasemap(cfg.basemap_url || OSM_FALLBACK_URL, cfg.basemap_provider || "osm_fallback");
+        } else {
+          setBasemap(OSM_FALLBACK_URL, "osm_fallback");
+        }
+      } catch {
+        setBasemap(OSM_FALLBACK_URL, "osm_fallback");
+      }
+      loadData("peak_replay");
+    }
+
+    initDashboard();
+  </script>
+</body>
+</html>
