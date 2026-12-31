@@ -3,6 +3,7 @@ import pandas as pd
 from fastapi.testclient import TestClient
 
 import app.main as main_module
+import scripts.train_pipeline as train_module
 import src.ingest as ingest_module
 from app.main import app
 from src.config import (
@@ -180,3 +181,38 @@ def test_live_empty_stations_returns_503_and_cache_works(monkeypatch):
     assert p1.status_code == 200
     assert p2.status_code == 200
     assert calls["count"] == 1  # second request served from TTL cache
+
+
+def test_normalize_firms_and_historical_feature_join():
+    """Verify FIRMS normalization drops low confidence and historical join builds features."""
+    raw_firms = pd.DataFrame(
+        [
+            {"latitude": 30.5, "longitude": 75.5, "frp": 95.0, "acq_date": "2025-11-08", "acq_time": 400, "confidence": "n"},
+            {"latitude": 30.6, "longitude": 75.6, "frp": 12.0, "acq_date": "2025-11-08", "acq_time": 500, "confidence": "l"},
+        ]
+    )
+    fires = ingest_module.normalize_firms_df(raw_firms)
+    assert len(fires) == 1
+    assert fires.loc[0, "acq_datetime"] == pd.Timestamp("2025-11-08 04:00:00", tz="UTC")
+
+    ts = pd.Timestamp("2025-11-08 16:00:00", tz="UTC")
+    stations = pd.DataFrame(
+        [{"station_name": "Test Station", "lat": 28.6139, "lon": 77.2090, "pm25": 240.0, "timestamp": ts}]
+    )
+    weather = pd.DataFrame(
+        [
+            {
+                "wind_speed_10m": 12.0,
+                "wind_direction_10m": 315.0,
+                "boundary_layer_height": 200.0,
+                "temperature_2m": 19.0,
+                "relative_humidity_2m": 50.0,
+                "precipitation": 0.0,
+                "timestamp": ts,
+            }
+        ]
+    )
+    feat_df = train_module._build_historical_features(stations, weather, fires)
+    assert len(feat_df) == 1
+    assert feat_df.loc[0, "upwind_fire_count_24h"] == 1
+    assert feat_df.loc[0, "advection_weighted_frp"] > 0.0

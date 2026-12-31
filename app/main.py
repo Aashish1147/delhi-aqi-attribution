@@ -1,4 +1,5 @@
 import time
+from pathlib import Path
 from threading import Lock
 from typing import Literal
 
@@ -57,6 +58,9 @@ def get_frontend_config():
     return get_basemap_config()
 
 
+_PEAK_REPLAY_FIRES_PATH = Path("data/nov8_peak_fires.csv")
+
+
 def _load_peak_replay_inputs() -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
     """Load Nov 8, 2025 smog episode telemetry (with archive fallback if rate-limited)."""
     try:
@@ -77,14 +81,19 @@ def _load_peak_replay_inputs() -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
             {"station_name": "Gurugram Sec 51", "lat": 28.4227, "lon": 77.0667, "pm25": 318.0, "timestamp": w["timestamp"]},
         ]
     )
-    fires_df = pd.DataFrame(
-        [
-            {"latitude": 30.34, "longitude": 76.38, "frp": 82.0, "acq_datetime": w["timestamp"] - pd.Timedelta(hours=14)},
-            {"latitude": 30.90, "longitude": 75.85, "frp": 115.0, "acq_datetime": w["timestamp"] - pd.Timedelta(hours=18)},
-            {"latitude": 29.97, "longitude": 76.84, "frp": 64.0, "acq_datetime": w["timestamp"] - pd.Timedelta(hours=9)},
-            {"latitude": 30.21, "longitude": 74.95, "frp": 98.0, "acq_datetime": w["timestamp"] - pd.Timedelta(hours=22)},
-        ]
-    )
+    if _PEAK_REPLAY_FIRES_PATH.exists():
+        fires_df = pd.read_csv(_PEAK_REPLAY_FIRES_PATH)
+        fires_df["acq_datetime"] = pd.to_datetime(fires_df["acq_datetime"], utc=True)
+        fires_df = fires_df.sort_values("frp", ascending=False).reset_index(drop=True)
+    else:
+        fires_df = pd.DataFrame(
+            [
+                {"latitude": 30.34, "longitude": 76.38, "frp": 82.0, "acq_datetime": w["timestamp"] - pd.Timedelta(hours=14)},
+                {"latitude": 30.90, "longitude": 75.85, "frp": 115.0, "acq_datetime": w["timestamp"] - pd.Timedelta(hours=18)},
+                {"latitude": 29.97, "longitude": 76.84, "frp": 64.0, "acq_datetime": w["timestamp"] - pd.Timedelta(hours=9)},
+                {"latitude": 30.21, "longitude": 74.95, "frp": 98.0, "acq_datetime": w["timestamp"] - pd.Timedelta(hours=22)},
+            ]
+        )
     return stations_df, fires_df, w
 
 

@@ -1,6 +1,8 @@
 import io
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
 from threading import Lock
 
 import httpx
@@ -49,22 +51,29 @@ def _fetch_location_latest(
     return rows
 
 
+def _fetch_openaq_locations(
+    client: httpx.Client, headers: dict, limit: int = 100
+) -> list[dict]:
+    """Fetch Delhi-NCR locations reporting PM2.5 (parameter_id=2) from OpenAQ v3."""
+    bbox_str = ",".join(map(str, DELHI_BBOX))
+    loc_resp = client.get(
+        "https://api.openaq.org/v3/locations",
+        headers=headers,
+        params={"bbox": bbox_str, "parameters_id": 2, "limit": limit},
+    )
+    loc_resp.raise_for_status()
+    return loc_resp.json().get("results", [])
+
+
 def fetch_openaq_live_pm25() -> pd.DataFrame:
     """Pull latest PM2.5 readings for active Delhi-NCR stations via OpenAQ v3."""
     if not OPENAQ_API_KEY:
         raise ValueError("Missing OPENAQ_API_KEY in environment.")
 
     headers = {"X-API-Key": OPENAQ_API_KEY}
-    bbox_str = ",".join(map(str, DELHI_BBOX))
 
     with httpx.Client(timeout=20.0) as client:
-        loc_resp = client.get(
-            "https://api.openaq.org/v3/locations",
-            headers=headers,
-            params={"bbox": bbox_str, "parameters_id": 2, "limit": 100},
-        )
-        loc_resp.raise_for_status()
-        locations = loc_resp.json().get("results", [])
+        locations = _fetch_openaq_locations(client, headers)
 
         sensor_meta = {}
         location_ids = []
@@ -99,6 +108,157 @@ def fetch_openaq_live_pm25() -> pd.DataFrame:
     return df
 
 
+def _fetch_sensor_hours(
+    client: httpx.Client,
+    meta: dict,
+    headers: dict,
+    dt_from: str,
+    dt_to: str,
+) -> list[dict]:
+    """Fetch paginated hourly PM2.5 averages for a single OpenAQ v3 sensor."""
+    rows: list[dict] = []
+    page = 1
+    while True:
+        resp = client.get(
+            f"https://api.openaq.org/v3/sensors/{meta['sensor_id']}/hours",
+            headers=headers,
+            params={
+                "datetime_from": dt_from,
+                "datetime_to": dt_to,
+                "limit": 1000,
+                "page": page,
+            },
+        )
+        if resp.status_code == 429:
+            time.sleep(1.5)
+            continue
+        if resp.status_code != 200:
+            break
+
+        results = resp.json().get("results", [])
+        if not results:
+            break
+
+        for item in results:
+            val = item.get("value")
+            period = item.get("period") or {}
+            dt_end = (period.get("datetimeTo") or {}).get("utc")
+            dt_start = (period.get("datetimeFrom") or {}).get("utc")
+            if val is None or not (0 < val < 1500) or not dt_end:
+                continue
+
+            # CPCB/DPCC IST hours end at :30Z; midpoint rounds cleanly to UTC hour.
+            end_ts = pd.Timestamp(dt_end)
+            if dt_start:
+                start_ts = pd.Timestamp(dt_start)
+                ts = (start_ts + (end_ts - start_ts) / 2).round("h")
+            else:
+                ts = end_ts.round("h")
+
+            rows.append(
+                {
+                    "station_name": meta["station_name"],
+                    "lat": meta["lat"],
+                    "lon": meta["lon"],
+                    "pm25": float(val),
+                    "timestamp": ts,
+                }
+            )
+
+        if len(results) < 1000:
+            break
+        page += 1
+    return rows
+
+
+def fetch_openaq_historical_pm25(
+    start_date: str,
+    end_date: str,
+    max_stations: int = 25,
+) -> pd.DataFrame:
+    """Pull historical hourly PM2.5 averages across Delhi-NCR stations via OpenAQ v3."""
+    if not OPENAQ_API_KEY:
+        raise ValueError("Missing OPENAQ_API_KEY in environment.")
+
+    headers = {"X-API-Key": OPENAQ_API_KEY}
+    dt_from = f"{start_date}T00:00:00Z"
+    dt_to = f"{end_date}T23:59:59Z"
+
+    with httpx.Client(timeout=30.0) as client:
+        locations = _fetch_openaq_locations(client, headers)
+
+        sensors: list[dict] = []
+        for loc in locations:
+            dt_last = (loc.get("datetimeLast") or {}).get("utc", "")
+            dt_first = (loc.get("datetimeFirst") or {}).get("utc", "")
+            if not dt_last or not dt_first:
+                continue
+            if dt_last < start_date or dt_first > f"{end_date}T23:59:59Z":
+                continue
+
+            coords = loc.get("coordinates", {})
+            lat, lon = coords.get("latitude"), coords.get("longitude")
+            if lat is None or lon is None:
+                continue
+
+            for s in loc.get("sensors", []):
+                if s.get("parameter", {}).get("id") == 2:
+                    sensors.append(
+                        {
+                            "sensor_id": s["id"],
+                            "station_name": loc["name"],
+                            "lat": float(lat),
+                            "lon": float(lon),
+                        }
+                    )
+                    break
+
+        records: list[dict] = []
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [
+                pool.submit(_fetch_sensor_hours, client, meta, headers, dt_from, dt_to)
+                for meta in sensors[:max_stations]
+            ]
+            for fut in futures:
+                records.extend(fut.result())
+
+    df = pd.DataFrame(records)
+    if df.empty:
+        return pd.DataFrame(
+            columns=["station_name", "lat", "lon", "pm25", "timestamp"]
+        )
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    return (
+        df.groupby(["station_name", "lat", "lon", "timestamp"], as_index=False)["pm25"]
+        .mean()
+        .sort_values(["timestamp", "station_name"])
+        .reset_index(drop=True)
+    )
+
+
+def normalize_firms_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Standardize NASA FIRMS VIIRS/MODIS fire hotspot CSV columns and filter low confidence."""
+    cols = ["latitude", "longitude", "frp", "acq_datetime"]
+    if df.empty or "latitude" not in df.columns:
+        return pd.DataFrame(columns=cols)
+
+    df = df.copy()
+    time_str = df["acq_time"].astype(str).str.zfill(4)
+    df["acq_datetime"] = pd.to_datetime(
+        df["acq_date"].astype(str) + " " + time_str,
+        format="%Y-%m-%d %H%M",
+        utc=True,
+    )
+    if "confidence" in df.columns:
+        df = df[df["confidence"].astype(str).str.lower() != "l"]
+    return df[cols].drop_duplicates().reset_index(drop=True)
+
+
+def load_nasa_firms_csv(path: str | Path) -> pd.DataFrame:
+    """Load and normalize a local NASA FIRMS archive CSV file."""
+    return normalize_firms_df(pd.read_csv(path))
+
+
 def fetch_nasa_firms_fires(day_range: int = 2) -> pd.DataFrame:
     """Pull live VIIRS active fire hotspots across Punjab/Haryana/NCR."""
     if not NASA_FIRMS_MAP_KEY:
@@ -110,18 +270,46 @@ def fetch_nasa_firms_fires(day_range: int = 2) -> pd.DataFrame:
     )
     resp = httpx.get(url, timeout=25.0)
     resp.raise_for_status()
+    return normalize_firms_df(pd.read_csv(io.StringIO(resp.text)))
 
-    df = pd.read_csv(io.StringIO(resp.text))
-    if df.empty or "latitude" not in df.columns:
+
+def fetch_nasa_firms_archive(
+    start_date: str,
+    end_date: str,
+    source: str = "VIIRS_SNPP_SP",
+    raw_save_path: str | Path | None = None,
+) -> pd.DataFrame:
+    """Pull science-quality historical VIIRS active fire hotspots in 5-day chunks."""
+    if not NASA_FIRMS_MAP_KEY:
+        raise ValueError("Missing NASA_FIRMS_MAP_KEY in environment.")
+
+    cur = datetime.strptime(start_date, "%Y-%m-%d").date()
+    end = datetime.strptime(end_date, "%Y-%m-%d").date()
+    raw_frames: list[pd.DataFrame] = []
+
+    with httpx.Client(timeout=30.0) as client:
+        while cur <= end:
+            chunk_days = min(5, (end - cur).days + 1)
+            url = (
+                f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/"
+                f"{NASA_FIRMS_MAP_KEY}/{source}/{FIRE_BBOX}/{chunk_days}/{cur.isoformat()}"
+            )
+            resp = client.get(url)
+            resp.raise_for_status()
+            chunk_df = pd.read_csv(io.StringIO(resp.text))
+            if not chunk_df.empty and "latitude" in chunk_df.columns:
+                raw_frames.append(chunk_df)
+            cur += timedelta(days=chunk_days)
+
+    if not raw_frames:
         return pd.DataFrame(columns=["latitude", "longitude", "frp", "acq_datetime"])
 
-    time_str = df["acq_time"].astype(str).str.zfill(4)
-    df["acq_datetime"] = pd.to_datetime(
-        df["acq_date"] + " " + time_str, format="%Y-%m-%d %H%M", utc=True
-    )
-    if "confidence" in df.columns:
-        df = df[df["confidence"].astype(str).str.lower() != "l"]
-    return df[["latitude", "longitude", "frp", "acq_datetime"]].reset_index(drop=True)
+    combined_raw = pd.concat(raw_frames, ignore_index=True).drop_duplicates()
+    if raw_save_path is not None:
+        save_p = Path(raw_save_path)
+        save_p.parent.mkdir(parents=True, exist_ok=True)
+        combined_raw.to_csv(save_p, index=False)
+    return normalize_firms_df(combined_raw)
 
 
 def _fetch_met_no_live_weather(lat: float, lon: float) -> pd.DataFrame:
@@ -146,7 +334,6 @@ def _fetch_met_no_live_weather(lat: float, lon: float) -> pd.DataFrame:
 
         ts = pd.to_datetime(entry["time"], utc=True)
         ist_hour = (ts.hour + 5.5) % 24.0
-        # Daytime convective mixing vs shallow nocturnal boundary layer estimate
         est_blh = 750.0 if 9.0 <= ist_hour <= 17.0 else 220.0
         rows.append(
             {
